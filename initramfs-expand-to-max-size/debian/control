@@ -1,0 +1,15 @@
+Source: initramfs-expand-to-max-size
+Section: admin
+Priority: optional
+Maintainer: m4dm4x1337 <madmax@example.invalid>
+Build-Depends: debhelper-compat (= 11)
+Standards-Version: 4.7.2
+
+Package: initramfs-expand-to-max-size
+Architecture: all
+Depends: ${misc:Depends}, cryptsetup-bin | cryptsetup, e2fsprogs, gdisk, initramfs-tools, lvm2, udev
+Homepage: https://github.com/m4dm4x1337/initramfs-expand-to-max-size
+Description: initramfs hook to expand encrypted LVM images to disk size
+ This package installs an initramfs script and hook that can expand the last
+ GPT/LUKS/LVM partition, the LUKS mapping, the LVM physical volume, the last
+ logical volume, and its ext filesystem to the available disk size.

@@ -1,0 +1,828 @@
+#!/bin/sh
+
+quiet=n
+
+PREREQ="udev keymap"
+
+prereqs() {
+  echo "${PREREQ}"
+}
+
+case "$1" in
+  prereqs)
+    prereqs
+    exit 0
+    ;;
+esac
+
+. /scripts/functions
+
+do_sleep() {
+  # BusyBox ash 1.36 can interrupt its sleep builtin on SIGCHLD, which makes
+  # background-process polling loops run too fast.  Use the external applet.
+  # https://web.archive.org/web/20241009195646/https://bugs.busybox.net/show_bug.cgi?id=15619
+  /bin/sleep "$@"
+}
+
+MYTAG=expand-to-max-size
+LOGFILE=/run/initramfs/expand-to-max-size.log
+
+EXPAND_TO_MAX_SIZE=yes
+CRYPTOPTS=
+ASK_EXPAND=0
+FORCE_EXPAND=0
+INTERACTIVE=0
+current_action=
+action_open=0
+
+export LVM_SUPPRESS_FD_WARNINGS=1
+
+for CMD_PARAM in ${CMDLINE:=$( cat /proc/cmdline )}; do
+  case ${CMD_PARAM} in
+    expand-to-max-size=*)
+      EXPAND_TO_MAX_SIZE=${CMD_PARAM#expand-to-max-size=}
+      ;;
+    cryptopts=*)
+      CRYPTOPTS=${CMD_PARAM#cryptopts=}
+      ;;
+  esac
+done
+
+case "$EXPAND_TO_MAX_SIZE" in
+  0|no|false)
+    ;;
+  ask)
+    ASK_EXPAND=1
+    ;;
+  ''|1|yes|true|auto)
+    ;;
+  force)
+    FORCE_EXPAND=1
+    ;;
+  *)
+    ;;
+esac
+
+# https://busybox.net/FAQ.html#job_control
+if [ "$ASK_EXPAND" = 1 ] && [ -z "$CTTYHACK" ]; then
+  if command -v chvt >/dev/null 2>&1; then
+    chvt 1 >/dev/null 2>&1 || :
+  fi
+  if command -v setsid >/dev/null 2>&1; then
+    read -r CONSOLE REST </proc/consoles
+    if [ "${CONSOLE}" = "tty0" ]; then
+      CONSOLE="tty1"
+    fi
+    CTTYHACK=1 setsid sh -c "exec '$0' <>/dev/${CONSOLE} 1>&0 2>&1"
+    exit $?
+  else
+    CTTYHACK=1 sh -c "exec '$0' </dev/console >/dev/console 2>&1"
+    exit $?
+  fi
+fi
+
+if [ ! -d "${LOGFILE%/*}" ]; then
+  LOGFILE=/tmp/expand-to-max-size.log
+fi
+
+: > "$LOGFILE" 2>/dev/null || LOGFILE=/tmp/expand-to-max-size.log
+: > "$LOGFILE"
+
+log_begin_msg "Starting expand-to-max-size"
+
+case "$EXPAND_TO_MAX_SIZE" in
+  0|no|false)
+    log_warning_msg "disabled, found boot parameter expand-to-max-size=$EXPAND_TO_MAX_SIZE"
+    exit 0
+    ;;
+  ask)
+    ASK_EXPAND=1
+    ;;
+  ''|1|yes|true|auto)
+    ;;
+  force)
+    FORCE_EXPAND=1
+    ;;
+  *)
+    log_warning_msg "disabled, invalid boot parameter expand-to-max-size=$EXPAND_TO_MAX_SIZE"
+    exit 0
+    ;;
+esac
+
+modprobe -qb dm-crypt
+if [ $? -ne 0 ]; then
+  log_failure_msg "missing kernel module dm-crypt"
+  exit 0
+fi
+
+PRINTK=
+OPENED_LUKS=0
+ACTIVATING_VG=0
+ACTIVATED_VG=0
+TARGET=
+SOURCE=
+KEY=
+DEV=
+PV_DM_PATH=
+VG_NAME=
+LUKS_DUMP=
+LUKS_VERSION=
+
+if [ -n "$CRYPTOPTS" ]; then
+  OLD_IFS=$IFS
+  IFS=,
+
+  for PARAM in $CRYPTOPTS; do
+    case $PARAM in
+      target=*) TARGET=${PARAM#target=} ;;
+      source=*) SOURCE=${PARAM#source=} ;;
+         key=*) KEY=${PARAM#key=} ;;
+    esac
+  done
+
+  IFS=$OLD_IFS
+  unset OLD_IFS
+elif [ -f /cryptroot/crypttab ]; then
+  read -r TARGET SOURCE KEY OPTIONS < /cryptroot/crypttab # EXAMPLE: crypto-disk UUID=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX /cryptroot/keyfiles/crypto-disk.key luks,initramfs
+elif [ -f /conf/conf.d/cryptroot ]; then
+  OLD_IFS=$IFS
+  IFS=,
+
+  while IFS="" read -r LINE || [ -n "$LINE" ]; do # EXAMPLE: target=crypto-disk,source=UUID=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX,key=/cryptroot-keyfiles/crypto-disk.key,lvm=crypto-root
+    for PARAM in $LINE; do
+      case $PARAM in
+        target=*) TARGET=${PARAM#target=} ;;
+        source=*) SOURCE=${PARAM#source=} ;;
+           key=*) KEY=${PARAM#key=} ;;
+      esac
+    done
+  done < /conf/conf.d/cryptroot
+
+  IFS=$OLD_IFS
+  unset OLD_IFS
+else
+  log_failure_msg "missing cryptroot config file"
+  exit 0
+fi
+
+if [ -z "$TARGET" ]; then
+  log_failure_msg "'target' missing in cryptroot config"
+  exit 0
+elif [ -z "$SOURCE" ]; then
+  log_failure_msg "'source' missing in cryptroot config"
+  exit 0
+elif [ -z "$KEY" ]; then
+  log_failure_msg "'key' missing in cryptroot config"
+  exit 0
+elif [ "$KEY" = "none" ]; then
+  log_failure_msg "key file missing in cryptroot config"
+  exit 0
+fi
+
+case "$SOURCE" in
+  UUID=*)      SOURCE_PATH="/dev/disk/by-uuid/${SOURCE#UUID=}" ;;
+  LABEL=*)     SOURCE_PATH="/dev/disk/by-label/${SOURCE#LABEL=}" ;;
+  PARTUUID=*)  SOURCE_PATH="/dev/disk/by-partuuid/${SOURCE#PARTUUID=}" ;;
+  PARTLABEL=*) SOURCE_PATH="/dev/disk/by-partlabel/${SOURCE#PARTLABEL=}" ;;
+  /dev/*)      SOURCE_PATH="$SOURCE" ;;
+  *)
+    log_failure_msg "unsupported root device source '$SOURCE'"
+    exit 0
+    ;;
+esac
+
+WAIT_COUNT=5
+while [ "$WAIT_COUNT" -gt 0 ] && ! [ -b "$SOURCE_PATH" ]; do
+  do_sleep 1
+  WAIT_COUNT=$(( WAIT_COUNT - 1 ))
+done
+
+if ! [ -b "$SOURCE_PATH" ]; then
+  log_failure_msg "root device '$SOURCE' unavailable after waiting 5 seconds"
+  exit 0
+elif ! DEV=$( readlink -f "$SOURCE_PATH" 2>/dev/null ) || [ -z "$DEV" ]; then
+  log_failure_msg "failed to determinate device path of crypto partition '$SOURCE'"
+  exit 0
+elif ! [ -b "$DEV" ]; then
+  log_failure_msg "got device path '$DEV' from '$SOURCE' but it is not a block device"
+  exit 0
+fi
+
+PV_DM_PATH=/dev/mapper/$TARGET
+
+log_detail() { # $* = message
+  printf '%s\n' "$*" >> "$LOGFILE"
+}
+
+finish_action() {
+  if [ "$INTERACTIVE" = 0 ] && [ "$action_open" = 1 ]; then
+    log_end_msg
+    action_open=0
+  fi
+}
+
+render_header() { # $1 = title, $2 = subtitle
+  if [ "$INTERACTIVE" = 1 ]; then
+    title=$1
+    subtitle=${2:-}
+
+    echo
+
+    if [ -n "$subtitle" ]; then
+      printf ' %s (\033[1;36m%s\033[0m)\n' "$title" "$subtitle"
+      width=$(( ${#title} + ${#subtitle} + 3 ))
+    else
+      printf ' %s\n' "$title"
+      width=${#title}
+    fi
+
+    printf ' '
+    printf "%${width}s\n" | tr ' ' '='
+    echo
+  elif [ -n "${2:-}" ]; then
+    log_detail "$1 ($2)"
+  else
+    log_detail "$1"
+  fi
+}
+
+render_action() { # $1 = message
+  finish_action
+  current_action=$1
+  log_detail
+  log_detail "== $current_action =="
+
+  if [ "$INTERACTIVE" = 1 ]; then
+    padding=$(( 47 - ${#current_action} ))
+
+    if [ "$padding" -lt 1 ]; then
+      padding=1
+    fi
+
+    printf ' \033[1;37m%s\033[0m' "$current_action"
+    printf "%${padding}s" ''
+  else
+    log_begin_msg "$current_action"
+    action_open=1
+  fi
+}
+
+render_success() { # $1 = message, $2 = additional info
+  log_detail "OK"
+
+  if [ "$INTERACTIVE" = 1 ]; then
+    printf ' \033[1;32m%s\033[0m%b\n\n' "$1" "${2:+ $2}"
+  else
+    finish_action
+  fi
+}
+
+render_failure() { # $1 = message
+  log_detail "FAILED: $1"
+
+  if [ "$INTERACTIVE" = 1 ]; then
+    printf ' \033[1;31m%s\033[0m\n\n' "$1"
+  else
+    finish_action
+  fi
+
+  log_failure_msg "$1 (details: $LOGFILE)"
+}
+
+render_warning() { # $1 = message
+  log_detail "WARNING: $1"
+
+  if [ "$INTERACTIVE" = 1 ]; then
+    printf ' \033[1;33m%s\033[0m\n\n' "$1"
+  else
+    finish_action
+  fi
+
+  log_warning_msg "$1"
+}
+
+is_unsigned_integer() { # $1 = value
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+              *) return 0 ;;
+  esac
+}
+
+cat_key() { # $1 = passphrase or key file
+  if [ -n "$KEY" ] && [ "$KEY" = "$1" ]; then
+    cat "$KEY"
+  else
+    printf %s "$1"
+  fi
+}
+
+trim_file() { # $1 = file
+  sed 's/^ *//; s/ *$//' "$1" 2>/dev/null || true
+}
+
+do_get_last_lv_name() { # $1 = pv path
+  local pv_dm_path="$1"
+  lvm pvs --noheadings --options pvseg_start,segtype,lv_name "$pv_dm_path" 2>> "$LOGFILE" | {
+    local pvseg_start= segtype= lv_name=
+    local max_start=-1 max_lv_name=
+    while read -r pvseg_start segtype lv_name; do
+      case "$pvseg_start" in
+        ''|*[!0-9]*) continue ;;
+      esac
+      [ "$segtype" = "free" ] && continue
+      if [ "$pvseg_start" -gt "$max_start" ]; then
+        max_start="$pvseg_start"
+        max_lv_name="$lv_name"
+      fi
+    done
+    if [ -z "$max_lv_name" ]; then
+      return 1
+    fi
+    echo "$max_lv_name"
+  }
+}
+
+do_get_lv_path() { # $1 = vg name, $2 = lv name
+  local vg_name="$1"
+  local wanted_lv_name="$2"
+  lvm lvs --noheadings --options lv_path,lv_name "$vg_name" 2>> "$LOGFILE" | {
+    local lv_path= lv_name=
+    while read -r lv_path lv_name; do
+      [ "$lv_name" = "$wanted_lv_name" ] || continue
+      echo "$lv_path"
+      return 0
+    done
+    return 1
+  }
+}
+
+do_kill_plymouthd() {
+  local pids= pid=
+
+  if command -v plymouth >/dev/null 2>&1 && plymouth --ping >/dev/null 2>&1; then
+    plymouth quit >/dev/null 2>&1 || :
+    do_sleep 1
+  fi
+
+  if ! command -v pidof >/dev/null 2>&1; then
+    return 0
+  elif ! pids=$( pidof plymouthd 2>/dev/null ) || [ -z "$pids" ]; then
+    return 0
+  fi
+
+  for pid in $pids; do
+    kill "$pid" >/dev/null 2>&1 || :
+  done
+
+  do_sleep 1
+
+  if ! pids=$( pidof plymouthd 2>/dev/null ) || [ -z "$pids" ]; then
+    return 0
+  fi
+
+  for pid in $pids; do
+    kill -KILL "$pid" >/dev/null 2>&1 || :
+  done
+
+  do_sleep 1
+}
+
+ask_expand() {
+  disk_vendor=UNKNOWN_VENDOR
+  disk_model=UNKNOWN_MODEL
+
+  if [ -f "/sys/block/$disk_name/device/vendor" ]; then
+    disk_vendor=$( trim_file "/sys/block/$disk_name/device/vendor" )
+  fi
+
+  if [ -f "/sys/block/$disk_name/device/model" ]; then
+    disk_model=$( trim_file "/sys/block/$disk_name/device/model" )
+  fi
+
+  if command -v clear >/dev/null 2>&1; then
+    clear
+  fi
+
+  echo
+  echo " EXPAND TO MAX SIZE"
+  echo " =================="
+  echo
+  echo
+  printf ' \033[1;33mNOTICE: System partition is not fully expanded:\033[0m \033[1;35m%s\033[0m\n' "$DEV"
+  echo
+  printf ' \033[1;36m%s %s\033[0m \033[1;34m(%s MiB of %s MiB AVAILABLE)\033[0m\n' \
+    "${disk_vendor:-UNKNOWN_VENDOR}" \
+    "${disk_model:-UNKNOWN_MODEL}" \
+    "$(( disk_free / 2048 ))" \
+    "$(( disk_size / 2048 ))"
+  echo
+  echo ' By enlarging the partition it is possible to use the entire'
+  echo ' space of the device.'
+  echo
+  printf ' \033[1;31mDO NOT DO THIS WITHOUT PREVIOUS BACKUP!\033[0m\n'
+  echo
+  echo
+  printf ' Type uppercase \033[1;36mYES\033[0m to expand the crypto partition: \033[1;36m'
+  read -r INPUT
+  printf '\033[0m'
+  echo
+  echo
+
+  if [ "$INPUT" != YES ]; then
+    log_warning_msg "expand-to-max-size skipped, user did not confirm"
+    echo ' You did not type YES, the partition was not resized!'
+    exit 0
+  fi
+
+  INTERACTIVE=1
+
+  if command -v clear >/dev/null 2>&1; then
+    clear
+  fi
+
+  render_header "EXPAND TO MAX SIZE" "$DEV"
+}
+
+pause_if_interactive() {
+  if [ "$INTERACTIVE" = 1 ]; then
+    echo
+    printf ' Press ENTER to continue'
+    read -r INPUT
+  fi
+}
+
+cleanup() {
+  cleanup_failed=0
+
+  if [ "$OPENED_LUKS" = 1 ] && [ -b "$PV_DM_PATH" ] && [ -z "$VG_NAME" ]; then
+    VG_NAME=$( lvm pvs --noheadings --options vg_name "$PV_DM_PATH" 2>> "$LOGFILE" | sed -n '1s/^ *//; 1s/ *$//; 1p' || true )
+  fi
+
+  if [ "$OPENED_LUKS" = 1 ] && [ -n "$VG_NAME" ] && [ -d "/dev/$VG_NAME" ]; then
+    if ! lvm vgchange --config 'backup {backup = 0 archive = 0}' --activate n "$VG_NAME" >> "$LOGFILE" 2>&1; then
+      log_detail "CLEANUP FAILED: VG DEACTIVATE FAILED"
+      cleanup_failed=1
+    elif ! do_sleep 1; then
+      log_detail "CLEANUP FAILED: SLEEP AFTER VG DEACTIVATE FAILED"
+      cleanup_failed=1
+    fi
+  fi
+
+  if [ "$OPENED_LUKS" = 1 ] && [ -b "$PV_DM_PATH" ]; then
+    if ! cryptsetup luksClose --batch-mode "$TARGET" >> "$LOGFILE" 2>&1; then
+      log_detail "CLEANUP FAILED: LUKS CLOSE FAILED"
+      cleanup_failed=1
+    elif ! do_sleep 1; then
+      log_detail "CLEANUP FAILED: SLEEP AFTER LUKS CLOSE FAILED"
+      cleanup_failed=1
+    fi
+  fi
+
+  return "$cleanup_failed"
+}
+
+restore_printk() {
+  if [ -n "$PRINTK" ]; then
+    echo "$PRINTK" >/proc/sys/kernel/printk
+    PRINTK=
+  fi
+}
+
+fail() { # $1 = message
+  render_failure "$1"
+  cleanup || log_warning_msg "cleanup failed (details: $LOGFILE)"
+  pause_if_interactive
+  restore_printk
+  exit 0
+}
+
+PRINTK=$(cat /proc/sys/kernel/printk)
+echo 0 >/proc/sys/kernel/printk
+trap restore_printk EXIT
+
+render_action "Read Cryptroot Config"
+
+render_success "OK" "\033[1;35m[$TARGET]\033[0m"
+
+render_action "Find Crypto Partition"
+
+render_success "OK" "\033[1;35m[$DEV]\033[0m"
+
+render_action "Inspect Crypto Partition"
+
+part_name=${DEV##*/}
+
+if ! LUKS_DUMP=$( cryptsetup luksDump "$DEV" 2>> "$LOGFILE" ); then
+  fail "LUKS DUMP FAILED"
+elif ! LUKS_VERSION=$( printf '%s\n' "$LUKS_DUMP" | sed -n 's/^Version:[[:space:]]*//p' ); then
+  fail "LUKS VERSION QUERY FAILED"
+fi
+
+case "$LUKS_VERSION" in
+  1|2) ;;
+    *) fail "UNSUPPORTED LUKS VERSION" ;;
+esac
+
+if ! read -r part_num < "/sys/class/block/$part_name/partition" 2>/dev/null; then
+  fail "PART_NUM QUERY FAILED"
+elif ! is_unsigned_integer "$part_num"; then
+  fail "PART_NUM NOT NUMERIC"
+elif ! read -r part_start < "/sys/class/block/$part_name/start" 2>/dev/null; then
+  fail "PART_START QUERY FAILED"
+elif ! is_unsigned_integer "$part_start"; then
+  fail "PART_START NOT NUMERIC"
+elif ! read -r part_size < "/sys/class/block/$part_name/size" 2>/dev/null; then
+  fail "PART_SIZE QUERY FAILED"
+elif ! is_unsigned_integer "$part_size"; then
+  fail "PART_SIZE NOT NUMERIC"
+elif ! part_path=$( readlink -f "/sys/class/block/$part_name" 2>/dev/null ); then
+  fail "PART_PATH QUERY FAILED"
+fi
+
+disk_path=${part_path%/*}
+disk_name=${disk_path##*/}
+
+if ! read -r disk_size < "/sys/block/$disk_name/size" 2>/dev/null; then
+  fail "DISK_SIZE QUERY FAILED"
+elif ! is_unsigned_integer "$disk_size"; then
+  fail "DISK_SIZE NOT NUMERIC"
+fi
+
+part_start_max=0
+
+for part in "$disk_path/$disk_name"?*; do
+  if [ ! -e "$part/start" ]; then
+    continue
+  elif ! read -r part_start_temp < "$part/start" 2>/dev/null; then
+    continue
+  elif ! is_unsigned_integer "$part_start_temp"; then
+    continue
+  elif [ "$part_start_temp" -gt "$part_start_max" ]; then
+    part_start_max=$part_start_temp
+  fi
+done
+
+part_current_last_sector=$(( part_start + part_size - 1 ))
+part_maximum_last_sector=$(( disk_size - 34 ))
+
+if [ "$part_current_last_sector" -gt "$part_maximum_last_sector" ]; then
+  fail "DISK IS TOO SMALL"
+elif [ "$part_num" -ne 3 ]; then
+  fail "CRYPTO PARTITION IS NOT PARTITION 3"
+elif [ "$part_start" -ne "$part_start_max" ]; then
+  fail "CRYPTO PARTITION IS NOT LAST"
+fi
+
+disk_free=$(( part_maximum_last_sector - part_current_last_sector ))
+part_expected_new_size=$(( part_size + disk_free ))
+
+render_success "OK" "\033[1;35m[$(( disk_free / 2048 )) MiB free]\033[0m"
+
+if [ "$ASK_EXPAND" = 1 ] && [ "$disk_free" -gt 0 ]; then
+  do_kill_plymouthd
+  ask_expand
+fi
+render_action "Extend Crypto Partition"
+
+if [ "$disk_free" -eq 0 ] && [ "$FORCE_EXPAND" -ne 1 ]; then
+  render_success "OK" "\033[1;35m[already expanded]\033[0m"
+  log_success_msg "expand-to-max-size skipped, crypto partition already uses the maximum size"
+  exit 0
+elif [ "$disk_free" -eq 0 ]; then
+  render_success "OK" "\033[1;35m[already expanded]\033[0m"
+elif ! printf '%s\n' \
+  x e m \
+  d "$part_num" \
+  n "$part_num" "$part_start" "$part_maximum_last_sector" 8E00 \
+  r h '1 2 3' N 04 Y EF N 8E N \
+  w Y |
+  gdisk "/dev/$disk_name" >> "$LOGFILE" 2>&1; then
+  fail "RESIZE PARTITION FAILED"
+elif ! do_sleep 1; then
+  fail "SLEEP FAILED"
+elif ! sync "/dev/$disk_name" >> "$LOGFILE" 2>&1; then
+  fail "SYNC DEVICE FAILED"
+elif ! part_detected_new_size=$( cat "/sys/class/block/$part_name/size" 2>> "$LOGFILE" ); then
+  fail "READ PARTITION SIZE FAILED"
+elif [ "$part_detected_new_size" -ne "$part_expected_new_size" ]; then
+  fail "UNEXPECTED NEW PARTITION SIZE"
+else
+  render_success "OK" "\033[1;35m[+$(( disk_free / 2048 )) MiB]\033[0m"
+fi
+
+render_action "Open LUKS Crypto Container"
+
+if [ -b "$PV_DM_PATH" ]; then
+  fail "LUKS ALREADY OPEN"
+elif ! cat_key "$KEY" | cryptsetup luksOpen --batch-mode --verbose --key-file=- "$DEV" "$TARGET" >> "$LOGFILE" 2>&1; then
+  fail "LUKS OPEN FAILED"
+elif [ ! -b "$PV_DM_PATH" ]; then
+  fail "PV_DM_PATH INVALID"
+elif ! do_sleep 1; then
+  fail "SLEEP FAILED"
+else
+  OPENED_LUKS=1
+  render_success "OK"
+fi
+
+render_action "Extend LUKS Crypto Container"
+
+if [ "$disk_free" -gt 0 ] && [ "$LUKS_VERSION" = 2 ] && \
+   ! cat_key "$KEY" | cryptsetup resize --batch-mode --key-file=- --verbose "$TARGET" >> "$LOGFILE" 2>&1; then
+  fail "CRYPTSETUP RESIZE FAILED"
+elif [ "$disk_free" -gt 0 ] && [ "$LUKS_VERSION" != 2 ] && \
+     ! cryptsetup resize --verbose "$TARGET" >> "$LOGFILE" 2>&1; then
+  fail "CRYPTSETUP RESIZE FAILED"
+elif [ "$disk_free" -gt 0 ] && ! do_sleep 1; then
+  fail "SLEEP FAILED"
+fi
+
+render_success "OK" "\033[1;35m[+$(( disk_free / 2048 )) MiB]\033[0m"
+
+render_action "Inspect LVM Physical Volume"
+
+if ! read -r pv_dev_size << LVM; then
+$( lvm pvs --noheadings --options dev_size --units b --nosuffix "$PV_DM_PATH" 2>> "$LOGFILE" )
+LVM
+  fail "PV_DEV_SIZE QUERY FAILED"
+elif ! is_unsigned_integer "$pv_dev_size"; then
+  fail "PV_DEV_SIZE NOT NUMERIC"
+elif ! read -r pe_start << LVM; then
+$( lvm pvs --noheadings --options pe_start --units b --nosuffix "$PV_DM_PATH" 2>> "$LOGFILE" )
+LVM
+  fail "PE_START QUERY FAILED"
+elif ! is_unsigned_integer "$pe_start"; then
+  fail "PE_START NOT NUMERIC"
+elif ! read -r pv_size << LVM; then
+$( lvm pvs --noheadings --options pv_size --units b --nosuffix "$PV_DM_PATH" 2>> "$LOGFILE" )
+LVM
+  fail "PV_SIZE QUERY FAILED"
+elif ! is_unsigned_integer "$pv_size"; then
+  fail "PV_SIZE NOT NUMERIC"
+elif ! read -r pe_count << LVM; then
+$( lvm pvs --noheadings --options pe_count --units b --nosuffix "$PV_DM_PATH" 2>> "$LOGFILE" )
+LVM
+  fail "PE_COUNT QUERY FAILED"
+elif ! is_unsigned_integer "$pe_count"; then
+  fail "PE_COUNT NOT NUMERIC"
+elif [ "$pe_count" -eq 0 ]; then
+  fail "PE_COUNT INVALID"
+elif [ $(( pv_size % pe_count )) -ne 0 ]; then
+  fail "PE_COUNT INVALID"
+fi
+
+pe_size=$(( pv_size / pe_count ))
+
+if [ "$pe_size" -eq 0 ] || [ $(( pe_size % 512 )) -ne 0 ]; then
+  fail "PE_SIZE INVALID"
+fi
+
+pe_free=$(( ( pv_dev_size - pe_start - pv_size ) / pe_size ))
+
+if [ "$pe_free" -lt 0 ]; then
+  fail "PE_FREE INVALID"
+fi
+
+render_success "OK"
+
+render_action "Extend LVM Physical Volume"
+
+if [ "$pe_free" -gt 0 ] && ! lvm pvresize --config 'backup {backup = 0 archive = 0}' --verbose "$PV_DM_PATH" >> "$LOGFILE" 2>&1; then
+  fail "PV RESIZE FAILED"
+elif [ "$pe_free" -gt 0 ] && ! do_sleep 1; then
+  fail "SLEEP FAILED"
+fi
+
+render_success "OK" "\033[1;35m[+$(( pe_free * pe_size / 1048576 )) MiB]\033[0m"
+
+render_action "Activate LVM Logical Volumes"
+
+if ! read -r vg_name << LVM; then
+$( lvm pvs --noheadings --options vg_name "$PV_DM_PATH" 2>> "$LOGFILE" )
+LVM
+  fail "VG_NAME QUERY FAILED"
+elif [ -z "$vg_name" ]; then
+  fail "VG_NAME EMPTY"
+else
+  ACTIVATING_VG=1
+fi
+
+if ! lvm vgchange --config 'backup {backup = 0 archive = 0}' --verbose --activate y "$vg_name" >> "$LOGFILE" 2>&1; then
+  fail "VG ACTIVATE FAILED"
+elif ! do_sleep 1; then
+  fail "SLEEP FAILED"
+else
+  ACTIVATED_VG=1
+  render_success "OK"
+fi
+
+render_action "Find Last Logical Volume"
+
+if ! lv_name=$( do_get_last_lv_name "$PV_DM_PATH" ); then
+  fail "LV_NAME QUERY FAILED"
+elif [ -z "$lv_name" ]; then
+  fail "LV_NAME EMPTY"
+elif ! lv_dm_path=$( do_get_lv_path "$vg_name" "$lv_name" ); then
+  fail "LV_DM_PATH QUERY FAILED"
+elif [ -z "$lv_dm_path" ]; then
+  fail "LV_DM_PATH EMPTY"
+elif [ ! -b "$lv_dm_path" ]; then
+  fail "LV_DM_PATH INVALID"
+fi
+
+render_success "OK" "\033[1;35m[$lv_dm_path]\033[0m"
+
+render_action "Extend Logical Volume"
+
+if ! read -r vg_free << LVM; then
+$( lvm pvs --noheadings --options vg_free --units b --nosuffix "$PV_DM_PATH" 2>> "$LOGFILE" )
+LVM
+  fail "VG_FREE QUERY FAILED"
+elif ! is_unsigned_integer "$vg_free"; then
+  fail "VG_FREE NOT NUMERIC"
+fi
+
+if [ "$vg_free" -gt 0 ] && ! lvm lvextend --config 'backup {backup = 0 archive = 0}' --verbose --autobackup n --force --nofsck --extents +100%FREE "$lv_dm_path" "$PV_DM_PATH" >> "$LOGFILE" 2>&1; then
+  fail "LV EXTEND FAILED"
+elif [ "$vg_free" -gt 0 ] && ! do_sleep 1; then
+  fail "SLEEP FAILED"
+fi
+
+render_success "OK" "\033[1;35m[+$(( vg_free / 1048576 )) MiB]\033[0m"
+
+render_action "Check File System Type"
+
+if ! fs_type=$( blkid -o value -s TYPE "$lv_dm_path" 2>> "$LOGFILE" ); then
+  fail "FS_TYPE QUERY FAILED"
+fi
+
+case "$fs_type" in
+  ext2|ext3|ext4) render_success "OK" "\033[1;35m[$fs_type]\033[0m" ;;
+              *) fail "UNSUPPORTED FILE SYSTEM" ;;
+esac
+
+render_action "Check File System"
+
+if ! e2fsck -f -n -v "$lv_dm_path" >> "$LOGFILE" 2>&1; then
+  fail "E2FSCK FAILED"
+fi
+
+render_success "OK"
+
+render_action "Inspect File System"
+
+if ! read -r lv_dev_size << LVM; then
+$( lvm lvs --noheadings --options lv_size --units b --nosuffix "$lv_dm_path" 2>> "$LOGFILE" )
+LVM
+  fail "LV_DEV_SIZE QUERY FAILED"
+elif ! is_unsigned_integer "$lv_dev_size"; then
+  fail "LV_DEV_SIZE NOT NUMERIC"
+elif ! read -r lv_fs_blk_count << DUMPE2FS; then
+$( dumpe2fs -h "$lv_dm_path" 2>> "$LOGFILE" | grep -F 'Block count:' | tr -s ' ' '\t' | cut -f3 )
+DUMPE2FS
+  fail "LV_FS_BLK_COUNT QUERY FAILED"
+elif ! is_unsigned_integer "$lv_fs_blk_count"; then
+  fail "LV_FS_BLK_COUNT NOT NUMERIC"
+elif ! read -r lv_fs_blk_size << DUMPE2FS; then
+$( dumpe2fs -h "$lv_dm_path" 2>> "$LOGFILE" | grep -F 'Block size:' | tr -s ' ' '\t' | cut -f3 )
+DUMPE2FS
+  fail "LV_FS_BLK_SIZE QUERY FAILED"
+elif ! is_unsigned_integer "$lv_fs_blk_size"; then
+  fail "LV_FS_BLK_SIZE NOT NUMERIC"
+elif [ $(( lv_fs_blk_size % 512 )) -ne 0 ]; then
+  fail "LV_FS_BLK_SIZE INVALID"
+fi
+
+lv_fs_size=$(( lv_fs_blk_count * lv_fs_blk_size ))
+
+if [ "$lv_fs_size" -gt "$lv_dev_size" ]; then
+  fail "LV_FS_SIZE INVALID"
+fi
+
+render_success "OK"
+
+render_action "Extend File System"
+
+if [ "$lv_fs_size" -lt "$lv_dev_size" ] && ! resize2fs -f "$lv_dm_path" >> "$LOGFILE" 2>&1; then
+  fail "RESIZE2FS FAILED"
+elif [ "$lv_fs_size" -lt "$lv_dev_size" ] && ! do_sleep 1; then
+  fail "SLEEP FAILED"
+fi
+
+render_success "OK" "\033[1;35m[+$(( ( lv_dev_size - lv_fs_size ) / 1048576 )) MiB]\033[0m"
+
+render_action "Cleanup"
+if ! cleanup; then
+  render_failure "CLEANUP FAILED"
+  pause_if_interactive
+  restore_printk
+  exit 0
+fi
+render_success "OK"
+
+log_success_msg "expand-to-max-size finished (details: $LOGFILE)"
+
+pause_if_interactive
+restore_printk
+
+exit 0

@@ -1,0 +1,43 @@
+#!/bin/sh
+
+# no pre requirement
+PREREQ=""
+
+prereqs() {
+  echo "${PREREQ}"
+}
+
+case "$1" in
+  prereqs)
+    prereqs
+    exit 0
+    ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+for COMMAND in blkid cryptsetup dumpe2fs e2fsck gdisk lvm resize2fs setsid; do
+
+  FILEPATH="$( command -v "$COMMAND" || true )"
+
+  if [ -z "$FILEPATH" ] || [ ! -e "$FILEPATH" ]; then
+    if [ "${verbose}" = "y" ]; then
+      echo "Skip non-existing command: $COMMAND"
+    fi
+    continue
+  fi
+
+  if [ -e "${DESTDIR}$FILEPATH" ] || \
+     [ -e "${DESTDIR}/usr/sbin/$COMMAND" ] || \
+     [ -e "${DESTDIR}/usr/bin/$COMMAND" ] || \
+     [ -e "${DESTDIR}/sbin/$COMMAND" ] || \
+     [ -e "${DESTDIR}/bin/$COMMAND" ]; then
+    if [ "${verbose}" = "y" ]; then
+      echo "Skip existing file: $FILEPATH"
+    fi
+    continue
+  fi
+
+  copy_exec "$FILEPATH"
+
+done

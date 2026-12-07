@@ -1,0 +1,14 @@
+#!/bin/sh
+
+set -e
+
+rm -rf \
+  initramfs-expand-to-max-size_*_* \
+  initramfs-expand-to-max-size_*.dsc \
+  initramfs-expand-to-max-size_*.tar.* \
+  initramfs-expand-to-max-size/debian/files \
+  initramfs-expand-to-max-size/debian/initramfs-expand-to-max-size/ \
+  initramfs-expand-to-max-size/debian/initramfs-expand-to-max-size.substvars \
+  initramfs-expand-to-max-size/debian/initramfs-expand-to-max-size.debhelper.log \
+  initramfs-expand-to-max-size/debian/debhelper-build-stamp \
+  initramfs-expand-to-max-size/debian/.debhelper/
